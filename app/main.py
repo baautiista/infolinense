@@ -651,7 +651,7 @@ def chatgpt_export_text(brand='',scope='publish'):
 
 _LABELS={'id':'id','medio':'brand','seccion':'section','sección':'section','titular':'headline','entradilla':'subtitle','texto':'body','redes':'social','unidas':'merged'}
 
-def parse_batch(text):
+def parse_batch(text, *, allow_new=False):
     """Lee lo que devuelve ChatGPT: bloques con ID, MEDIO, SECCIÓN, TITULAR, ENTRADILLA y TEXTO."""
     items,cur,key=[],None,None
     label=re.compile(r'^\s*[*#_>\-\s]*(ID|UNIDAS|MEDIO|SECCI[OÓ]N|TITULAR|ENTRADILLA|TEXTO|REDES)\s*[*_]*\s*(?:[:：.\-–]|(?<=ID)\s*(?=#?\d))\s*[*_]*\s*(.*)$',re.I)
@@ -667,10 +667,20 @@ def parse_batch(text):
             cur[key]=cur.get(key,'')+'\n'+line
     out=[]
     for it in items:
-        num=re.search(r'\d+',it.get('id',''))
-        if not num: continue
+        ref=it.get('id','').strip()
+        num=re.fullmatch(r'#?([0-9]{1,15})',ref)
+        if re.fullmatch(r'20[0-9]{6}(?:-[0-9]+)?',ref):
+            num=None
+        elif not num and ref.lower() not in ('','nuevo','nueva'):
+            raise HTTPException(400,'ID incorrecto. Usa un número de Desk, NUEVO o AAAAMMDD-01.')
+        if not num and not allow_new:
+            raise HTTPException(400,'Para referencias externas o sin número usa Subir en lote y activa Crear borradores.')
         clean_=lambda v: re.sub(r'\n{3,}','\n\n',re.sub(r'\*\*|__','',v or '')).strip()
-        row={'id':int(num.group()),**{k:clean_(v) for k,v in it.items() if k not in ('id','merged')}}
+        row={'id':int(num.group(1)) if num else 0,**{k:clean_(v) for k,v in it.items() if k not in ('id','merged')}}
+        if not num and ref[:1].isdigit():
+            row['external_ref']=ref
+        if re.search(r'\d+-\d+',it.get('merged','')):
+            raise HTTPException(400,'UNIDAS solo admite números internos de Desk separados por comas.')
         row['merged']=[int(x) for x in re.findall(r'\d+',it.get('merged','')) if int(x)!=row['id']]
         out.append(row)
     return out
@@ -681,16 +691,60 @@ def _brand_by_name(name,default):
         if n and (n in re.sub(r'\W+','',b['name'].lower()) or re.sub(r'\W+','',b['short'].lower()) in n): return slug
     return default
 
-class BatchIn(BaseModel): text:str
+class BatchIn(BaseModel):
+    text:str
+    create_new:bool=False
+
+def _import_draft(it):
+    import hashlib
+    from contextlib import closing
+    name=it.get('brand','').casefold().strip()
+    brand=next((k for k,b in brands.BRANDS.items()
+                if name in (k,b['name'].casefold(),b['short'].casefold())),None)
+    if not brand:
+        raise ValueError('Medio desconocido. Revisa MEDIO.')
+    title,sub,body=(it.get(k,'').strip() for k in ('headline','subtitle','body'))
+    if not title or not body or it.get('merged'):
+        raise ValueError('Un borrador nuevo necesita titular y texto, sin fusiones.')
+    key=it.get('external_ref') or hashlib.sha256((title+'\\n'+body).encode()).hexdigest()
+    url=f'desk-import:{brand}:{key}'
+    content=' '.join((title,sub,body[:1500]))
+    sec=layout.normalize_section('',content) if brand==brands.DEFAULT else (brands.detect_section(brand,content) or brands.find_section(brand,it.get('section') or '') or '')
+    with closing(db.conn()) as c, c:
+        c.execute('BEGIN IMMEDIATE')
+        existing=c.execute('SELECT a.id FROM candidates c LEFT JOIN articles a ON a.candidate_id=c.id WHERE c.url=?',(url,)).fetchone()
+        if existing:
+            raise ValueError(f"Referencia ya importada (ID {existing[0]}). Se conserva la versión existente.")
+        cid=c.execute('''INSERT INTO candidates(source_name,outlet,title,url,published_at,excerpt,raw_text,score,relevance,status,editorial_priority,brand,section)
+            VALUES('Redacción','Redacción',?,?,CURRENT_TIMESTAMP,?,?,90,'high','review_ready','today',?,?)''',(title,url,sub,body,brand,sec)).lastrowid
+        return c.execute('''INSERT INTO articles(candidate_id,section,headline,subtitle,body,social_text,status,brand,workflow)
+            VALUES(?,?,?,?,?,?,'review_ready',?,'lote')''',(cid,sec,title,sub,body,it.get('social') or body,brand)).lastrowid
+
 
 @app.post('/api/import/chatgpt',dependencies=[Depends(require_auth)])
 def import_chatgpt(body:BatchIn):
     """Sube en lote lo redactado por ChatGPT: cada noticia (por su ID) recibe medio, sección, titular, entradilla y texto."""
-    items=parse_batch(body.text)
+    items=parse_batch(body.text.lstrip('\\ufeff'),allow_new=body.create_new)
     if not items: raise HTTPException(400,'No encuentro noticias con «ID:». Pega el texto tal cual lo devolvió ChatGPT.')
-    done,errors,merged=[],[],[]
-    for it in items:
+    done,errors,merged,created=[],[],[],[]
+    reserved={it['id'] for it in items if it['id']}
+    if any(not it['id'] for it in items) and (reserved or any(it['merged'] for it in items)):
+        raise HTTPException(400,'Separa las altas de las actualizaciones y fusiones en dos lotes.')
+    for pos,it in enumerate(items,1):
+        if not it['id']:
+            if not body.create_new:
+                raise HTTPException(400,'Activa Crear borradores.')
+            try:
+                aid=_import_draft(it)
+                created.append(aid)
+                done.append(aid)
+            except ValueError as exc:
+                errors.append(f'Bloque {pos} · {exc}')
+            continue
         a=db.row('SELECT * FROM articles WHERE id=?',(it['id'],))
+        if a and a.get('scheduled_at'):
+            errors.append(f"ID {it['id']}: ya programada")
+            continue
         if not a: errors.append(f"ID {it['id']}: no existe"); continue
         if a['status']=='published': errors.append(f"ID {it['id']}: ya publicada"); continue
         brand=_brand_by_name(it.get('brand'),a.get('brand') or brands.DEFAULT)
@@ -711,7 +765,7 @@ def import_chatgpt(body:BatchIn):
                 db.exec_('UPDATE articles SET hidden=1,updated_at=CURRENT_TIMESTAMP WHERE id=?',(mid,)); merged.append(mid)
     db.log('batch',f'Lote de ChatGPT: {len(done)} noticias'+(f', {len(merged)} unidas' if merged else ''))
     if done: db.set_setting('last_lote_ids',json.dumps([i for i in done if i not in merged]))  # lo que va a Canva
-    return {'updated':len(done),'ids':done,'merged':merged,'errors':errors}
+    return {'created':created,'updated':len(done)-len(created),'ids':done,'merged':merged,'errors':errors}
 
 _canva_job={'busy':False,'done':0,'total':0,'phase':'','result':None,'error':''}
 
@@ -972,7 +1026,7 @@ async def launch_batch(text:str=Form(''),brand:str=Form('infolinense'),txt:Uploa
     import zipfile as _zip
     from PIL import Image
     if txt is not None and not isinstance(txt,str): text=(await txt.read(5_000_000)).decode('utf-8','replace')
-    items=parse_batch(text) or []
+    items=parse_batch(text,allow_new=True) or []
     if not items:  # txt sin ID: bloques separados por «---» con TITULAR/TEXTO
         blocks=[b for b in re.split(r'\n\s*-{3,}\s*\n',text or '') if re.search(r'TITULAR',b,re.I)]
         items=[dict(parse_batch('ID: 0\n'+b)[0],id=0) for b in blocks if parse_batch('ID: 0\n'+b)]

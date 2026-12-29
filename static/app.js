@@ -208,6 +208,8 @@ function armGpt(v) {
     sheet.innerHTML = `<div class="sheet" role="dialog" aria-label="Subir en lote"><h2>Subir lo que ha redactado ChatGPT</h2>
       <p class="muted small">Pega aquí la respuesta entera (o elige el .txt). Cada noticia se rellena por su ID: medio, sección, titular, entradilla y texto.</p>
       <textarea id="batchText" rows="12" placeholder="ID: 123&#10;MEDIO: InfoLinense&#10;SECCIÓN: …&#10;TITULAR: …&#10;ENTRADILLA: …&#10;TEXTO: …"></textarea>
+      <label><input type="checkbox" id="createDrafts"> Crear borradores para ID vacío, NUEVO o fecha con sufijo (20270109-01)</label>
+      <p class="muted small">Separa las altas de los cambios en noticias existentes. Reutiliza la misma referencia si reintentas el envío. No se publica nada.</p>
       <input type="file" id="batchFile" accept=".txt,text/plain">
       <div class="row"><button class="btn" id="bNo">Cancelar</button><button class="btn primary" id="bOk">Subir</button></div><div id="bOut"></div></div>`;
     document.body.appendChild(sheet);
@@ -217,9 +219,9 @@ function armGpt(v) {
     sheet.querySelector('#bOk').onclick = async e => {
       const b = e.target; b.disabled = true; b.textContent = 'Subiendo…';
       try {
-        const r = await api('/api/import/chatgpt', { method: 'POST', body: JSON.stringify({ text: sheet.querySelector('#batchText').value }) });
-        sheet.querySelector('#bOut').innerHTML = `<p><b>${r.updated} noticias rellenadas${r.merged && r.merged.length ? `, ${r.merged.length} unidas a otras` : ''}.</b> Ya puedes crear el diseño en Canva o revisarlas en Publicar.</p>${r.errors.length ? `<p class="error small">${r.errors.map(esc).join('<br>')}</p>` : ''}`;
-        b.textContent = 'Hecho'; counts();
+        const r = await api('/api/import/chatgpt', { method: 'POST', body: JSON.stringify({ create_new: sheet.querySelector('#createDrafts').checked, text: sheet.querySelector('#batchText').value }) });
+        sheet.querySelector('#bOut').innerHTML = `<p><b>${r.created?.length ? 'Borradores creados · ' + r.created.map(esc).join(', ') + '. ' : ''}${r.updated} actualizadas${r.merged && r.merged.length ? `, ${r.merged.length} unidas a otras` : ''}.</b> ${r.ids?.length ? 'Revisa el contenido antes de diseñar.' : 'No se ha guardado ninguna noticia.'}</p>${r.errors.length ? `<p class="error small">${r.errors.map(esc).join('<br>')}</p>` : ''}`;
+        b.textContent = r.errors.length ? 'Reintentar' : 'Hecho'; b.disabled = !r.errors.length; counts();
       } catch (er) { toast(er.message); b.disabled = false; b.textContent = 'Subir' }
     };
   };
@@ -686,7 +688,7 @@ async function quickView(v) {
       $('#qOut').innerHTML = `<div class="${r.ok === false ? 'error' : ''}"><p><b>${r.scheduled_at ? 'Programada para ' + esc(whenText(r.scheduled_at)) : r.published ? '✓ Publicada' : esc(r.message || 'No se pudo publicar')}</b></p>
         ${lines_.length ? `<p class="small">${lines_.join('<br>')}</p>` : ''}${storyLine}${r.canva ? `<p class="small error">Imagen de Canva: ${esc(r.canva)}</p>` : ''}
         <div class="row wrap"><a class="btn small" href="#editor/${r.id}">Ver la noticia</a><button type="button" class="btn small" onclick="render()">Otra noticia</button></div></div>`;
-      b.textContent = 'Hecho'; counts();
+      b.textContent = r.errors.length ? 'Reintentar' : 'Hecho'; b.disabled = !r.errors.length; counts();
     } catch (er) { toast(er.message); b.disabled = false; b.textContent = btnLabel() }
   };
 }

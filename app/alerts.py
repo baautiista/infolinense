@@ -18,7 +18,8 @@ import requests
 from . import db
 
 KINDS = {'urgent': 'Noticias urgentes', 'failed': 'Fallos al publicar', 'topic': 'Novedades de temas que sigues',
-         'agenda': 'Agenda: eventos que llegan'}
+         'agenda': 'Agenda: eventos que llegan', 'special': 'Propuestas de carrusel o vídeo',
+         'pending': 'Noticias acumuladas en la bandeja (agrupadas)', 'update': 'Novedades de noticias ya publicadas'}
 URGENT = re.compile(r'\b(incendio|fuego|accidente|herid[oa]s?|fallec\w+|muert[oa]s?|detenid[oa]s?|desalojo|desalojad\w+|'
                     r'atropell\w+|tiroteo|apu[nñ]alad\w+|rescate|rescatad\w+|desaparecid[oa]|explosi[oó]n|derrumbe|'
                     r'corte\s+de\s+(agua|luz|tr[aá]fico)|sin\s+(agua|luz)|cierre\s+de\s+la\s+(frontera|verja)|colas?\s+en\s+la\s+(frontera|verja)|'

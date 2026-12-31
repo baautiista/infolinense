@@ -77,24 +77,27 @@ async function start() {
   await Promise.all([loadBrands(), loadSections()]);
   const h = location.hash.slice(1);
   if (h) return go(h);
-  // Al abrir, se va a la primera fase con trabajo pendiente.
-  try { const w = await api('/api/workflow'); go(w.sort ? 'sort' : w.review ? 'review' : w.drafting ? 'writing' : w.publish ? 'publish' : 'sort') } catch { go('sort') }
+  // Al abrir: directamente la bandeja de noticias pendientes de decisión.
+  go('inbox')
 }
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => go(b.dataset.view));
 $('#settingsBtn').onclick = () => go('settings');
 $('#backBtn').onclick = () => go(editorFrom);
 window.onhashchange = () => { const h = location.hash.slice(1); if (h && h !== currentHash()) go(h, true) };
+let inboxFocus = null;
 function currentHash() { return view === 'editor' ? `editor/${editorId}` : view }
 function go(target, fromHash) {
   const [v, id] = target.split('/');
   if (view !== 'editor' && v === 'editor') editorFrom = view === 'settings' ? 'review' : view;
-  view = ['sort', 'writing', 'review', 'publish', 'settings', 'editor', 'upload', 'agenda', 'stats', 'topics', 'efemerides'].includes(v) ? v : 'sort';
+  view = ['inbox', 'specials', 'calendar', 'sort', 'writing', 'review', 'publish', 'settings', 'editor', 'upload', 'agenda', 'stats', 'topics', 'efemerides'].includes(v) ? v : 'inbox';
+  document.body.classList.toggle('ib-mode', view === 'inbox');
+  inboxFocus = view === 'inbox' && id ? Number(id) : null;
   document.body.classList.toggle('wide', view === 'review');
   document.body.classList.toggle('editing', view === 'editor');
   editorId = view === 'editor' ? Number(id) : null;
   if (!fromHash) location.hash = currentHash();
-  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === (view === 'editor' ? editorFrom : view === 'agenda' || view === 'topics' ? 'sort' : view === 'stats' ? 'publish' : view)));
-  $('#title').textContent = { sort: 'Ordenar', writing: 'Redacción', review: 'Revisar', publish: 'Publicar', settings: 'Ajustes', editor: 'Noticia', upload: 'Subir noticia', agenda: 'Agenda', stats: 'Estadísticas', topics: 'Temas', efemerides: 'Efemérides Linenses' }[view];
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === (view === 'editor' ? editorFrom : view === 'agenda' || view === 'topics' ? 'sort' : view === 'stats' ? 'publish' : view === 'calendar' ? 'inbox' : view)));
+  $('#title').textContent = { inbox: 'Redacción IA', specials: 'Producciones especiales', calendar: 'Calendario', sort: 'Ordenar', writing: 'Redacción', review: 'Revisar', publish: 'Publicar', settings: 'Ajustes', editor: 'Noticia', upload: 'Subir noticia', agenda: 'Agenda', stats: 'Estadísticas', topics: 'Temas', efemerides: 'Efemérides Linenses' }[view];
   $('#backBtn').hidden = view !== 'editor';
   $('#scanBtn').hidden = view !== 'sort';
   $('#scanBtn').title = BRAND === 'cofrade' ? 'Consulta las fuentes y los resultados de Facebook disponibles. Las extracciones de pago están desactivadas por defecto.' : 'Buscar noticias nuevas';
@@ -103,14 +106,15 @@ function go(target, fromHash) {
 async function counts() {
   try {
     const w = await api('/api/workflow');
-    const n = { sort: w.sort, writing: w.drafting, review: w.review, publish: w.publish };
+    let ib = ''; try { ib = (await api('/api/inbox?brand=' + encodeURIComponent(BRAND === 'all' ? '' : BRAND))).items.length } catch { }
+    const n = { inbox: ib, sort: w.sort, writing: w.drafting, review: w.review, publish: w.publish };
     document.querySelectorAll('.tabs button').forEach(b => { const c = b.querySelector('.n'); if (c) c.textContent = n[b.dataset.view] || '' });
   } catch { }
 }
 async function render() {
   blobUrls.forEach(URL.revokeObjectURL); blobUrls = [];
   const v = $('#view'); v.innerHTML = '<p class="empty">Cargando…</p>'; window.scrollTo(0, 0);
-  try { await ({ sort: sortView, writing: writingView, review: reviewView, publish: publishView, settings, editor, upload: uploadView, agenda: agendaView, stats: statsView, topics: topicsView, efemerides: efemView }[view])(v) }
+  try { await ({ inbox: x => inboxView(x, inboxFocus), specials: specialsView, calendar: calendarView, sort: sortView, writing: writingView, review: reviewView, publish: publishView, settings, editor, upload: uploadView, agenda: agendaView, stats: statsView, topics: topicsView, efemerides: efemView }[view])(v) }
   catch (e) { if (token) v.innerHTML = `<p class="empty">${esc(e.message)}</p>` }
 }
 function nextPhase(label, target, note = '') { return `<div class="next"><p>${note}</p><button class="btn primary" onclick="go('${target}')">${label}</button></div>` }

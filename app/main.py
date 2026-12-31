@@ -20,7 +20,7 @@ from .auth import login, require_auth
 from starlette.concurrency import run_in_threadpool
 from .config import BASE_DIR, RENDER_DIR, UPLOAD_DIR, SCAN_INTERVAL_MINUTES, AUTO_PIPELINE, OPENAI_API_KEY, ADMIN_PASSWORD, JWT_SECRET, PUBLISH_MODE, CORS_ORIGINS, PUBLIC_BASE_URL, AUTO_PUBLISH
 
-VERSION='7.13.9'
+VERSION='7.14.0'
 app=FastAPI(title='InfoLinense Desk',version=VERSION)
 app.include_router(chatgpt_import_router)
 
@@ -1910,6 +1910,8 @@ def schedule_article(aid:int,body:ScheduleIn):
     local=when.astimezone(MADRID).isoformat(timespec='minutes')
     db.exec_("UPDATE articles SET status='approved',scheduled_at=?,scheduled_networks=?,scheduled_web=?,schedule_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
              (local,json.dumps(nets),int(use_web),aid))
+    try: db.exec_('UPDATE articles SET schedule_auto=0 WHERE id=?',(aid,))  # hora fijada a mano: la reorganización no la toca
+    except Exception: pass
     db.exec_("UPDATE candidates SET planned_at=?,plan_locked=1 WHERE id=?",(local,a['candidate_id']))
     db.log('schedule',f'Noticia {aid} programada para {local}')
     return {'ok':True,'scheduled_at':local,'networks':nets,'publish_web':use_web}
@@ -2332,6 +2334,123 @@ def activate_template(tid:str):
 async def upload_template():
     raise HTTPException(410,'Las plantillas se editan en Canva; no se admiten archivos PPTX')
 
+# ---------------------------------------------------------------- Redacción IA (bandeja móvil) y producciones especiales
+from . import newsroom
+class DiscardIn(BaseModel): reason:str='otro'; note:str=''
+class RedoIn(BaseModel): part:str; instructions:str=''
+class StateIn(BaseModel): state:str
+class InboxSettingsIn(BaseModel): threshold:int|None=None
+
+@app.get('/api/inbox',dependencies=[Depends(require_auth)])
+def inbox_list(brand:str=''):
+    items=newsroom.inbox(brand)
+    return {'items':items,'reasons':newsroom.DISCARD_REASONS,'parts':newsroom.REDO_PARTS,
+            'manual_mode':db.get_setting('manual_mode','1')=='1','ai':ai.AI_ENABLED,
+            'specials':len([s for s in newsroom.specials() if s['status']=='propuesta'])}
+@app.get('/api/inbox/settings',dependencies=[Depends(require_auth)])
+def inbox_settings():
+    from . import muse
+    return {'threshold':int(db.get_setting('inbox_notify_threshold','5') or 5),'muse':muse.status()}
+@app.put('/api/inbox/settings',dependencies=[Depends(require_auth)])
+def inbox_settings_set(body:InboxSettingsIn):
+    if body.threshold is not None: db.set_setting('inbox_notify_threshold',str(max(1,min(50,body.threshold))))
+    return inbox_settings()
+@app.get('/api/inbox/{aid}',dependencies=[Depends(require_auth)])
+def inbox_detail(aid:int):
+    d=newsroom.detail(aid)
+    if not d: raise HTTPException(404,'Noticia no encontrada')
+    return d
+@app.post('/api/inbox/{aid}/approve',dependencies=[Depends(require_auth)])
+def inbox_approve(aid:int):
+    """APROBAR: la noticia queda programada de verdad (web y redes conectadas) a la hora que conviene. No se vuelve a pedir permiso."""
+    newsroom._ensure()
+    a=db.row('SELECT * FROM articles WHERE id=?',(aid,))
+    if not a: raise HTTPException(404,'Noticia no encontrada')
+    if a['status'] in ('published','publishing'): raise HTTPException(400,'Ya está publicada')
+    if a['status']=='approved' and a.get('scheduled_at'): return {'ok':True,'scheduled_at':a['scheduled_at'],'reason':'Ya estaba programada','moved':[]}
+    if a['status'] not in ('draft','review_ready','approved'): raise HTTPException(400,'Esta noticia no está en la bandeja')
+    if not (a.get('headline') or '').strip() or len((a.get('body') or '').strip())<120: raise HTTPException(400,'Falta el titular o el texto')
+    if not newsroom.has_cover(a):
+        if canva.ready() and canva.connected() and a.get('image_local'):
+            try: newsroom.rebuild_cover(aid)
+            except Exception as e: raise HTTPException(400,'No se pudo crear la portada en Canva: '+str(e)[:200])
+            a=db.row('SELECT * FROM articles WHERE id=?',(aid,))
+        if not newsroom.has_cover(a): raise HTTPException(400,'Falta la portada terminada. Pulsa REHACER → Portada o sube la imagen final en el editor.')
+    c=db.row('SELECT * FROM candidates WHERE id=?',(a.get('candidate_id'),)) or {}
+    when,why=newsroom.slot_for(a,c)
+    prev,prev_sched=a['status'],a.get('scheduled_at')
+    r=schedule_article(aid,ScheduleIn(at=when.isoformat()))
+    db.exec_('UPDATE articles SET schedule_auto=1 WHERE id=?',(aid,))
+    moved=newsroom.make_room(aid,when,a.get('brand')) if newsroom.editorial_class(a,c) in ('ultima_hora','relevante') else []
+    newsroom.record(aid,'approve',why,'',prev,c.get('status'),prev_sched)
+    db.log('newsroom','Noticia %s aprobada: %s (%s)'%(aid,r['scheduled_at'],why))
+    return {'ok':True,'scheduled_at':r['scheduled_at'],'networks':r['networks'],'web':r['publish_web'],'reason':why,'moved':moved}
+@app.post('/api/inbox/{aid}/discard',dependencies=[Depends(require_auth)])
+def inbox_discard(aid:int,body:DiscardIn):
+    try: return newsroom.discard(aid,body.reason,body.note)
+    except LookupError as e: raise HTTPException(404,str(e))
+    except ValueError as e: raise HTTPException(400,str(e))
+@app.post('/api/inbox/{aid}/undo',dependencies=[Depends(require_auth)])
+def inbox_undo(aid:int):
+    try: return newsroom.undo(aid)
+    except LookupError as e: raise HTTPException(404,str(e))
+    except ValueError as e: raise HTTPException(400,str(e))
+@app.post('/api/inbox/{aid}/redo',dependencies=[Depends(require_auth)])
+def inbox_redo(aid:int,body:RedoIn):
+    try:
+        if body.part=='photo':
+            out=newsroom.redo_photo(aid,body.instructions); newsroom.cover_in_background(aid)
+        elif body.part=='cover':
+            out=newsroom.rebuild_cover(aid)
+        else:
+            if not ai.AI_ENABLED: raise HTTPException(400,'La IA no está configurada en Railway: no se puede rehacer el texto')
+            out=newsroom.redo_text(aid,body.part,body.instructions); newsroom.cover_in_background(aid)
+    except LookupError as e: raise HTTPException(404,str(e))
+    except ai.AIProviderError as e: raise HTTPException(502,str(e)[:300])
+    except ValueError as e: raise HTTPException(400,str(e))
+    return {'ok':True,'result':out,'card':newsroom.detail(aid)}
+@app.post('/api/inbox/{aid}/versions/{vid}/restore',dependencies=[Depends(require_auth)])
+def inbox_restore(aid:int,vid:int):
+    try: newsroom.restore(aid,vid)
+    except LookupError as e: raise HTTPException(404,str(e))
+    newsroom.cover_in_background(aid)
+    return newsroom.detail(aid)
+@app.get('/api/specials',dependencies=[Depends(require_auth)])
+def specials_list(all:int=0): return newsroom.specials(bool(all))
+@app.post('/api/specials/{sid}/state',dependencies=[Depends(require_auth)])
+def specials_state(sid:int,body:StateIn):
+    try: return newsroom.set_special_state(sid,body.state)
+    except LookupError as e: raise HTTPException(404,str(e))
+    except ValueError as e: raise HTTPException(400,str(e))
+@app.post('/api/specials/{sid}/prompt',dependencies=[Depends(require_auth)])
+def specials_prompt(sid:int):
+    newsroom.build_prompt(sid)
+    return db.row('SELECT id,prompt,prompt_state,prompt_error FROM special_productions WHERE id=?',(sid,))
+@app.get('/api/specials/{sid}/resources',dependencies=[Depends(require_auth)])
+def specials_resources(sid:int):
+    from fastapi.responses import Response
+    try: data,name=newsroom.special_resources_zip(sid)
+    except LookupError as e: raise HTTPException(404,str(e))
+    return Response(data,media_type='application/zip',headers={'Content-Disposition':'attachment; filename="%s"'%name})
+@app.get('/api/calendar',dependencies=[Depends(require_auth)])
+def calendar(brand:str=''):
+    """Todo lo aprobado y programado, por orden de salida (para mover, cancelar o publicar ya)."""
+    newsroom._ensure()
+    rows=db.rows("""SELECT a.id,a.brand,a.headline,a.section,a.scheduled_at,a.scheduled_networks,a.scheduled_web,a.schedule_error,a.schedule_auto,a.format_level
+                    FROM articles a WHERE a.status='approved' AND COALESCE(a.scheduled_at,'')!='' ORDER BY a.scheduled_at""")
+    rows=_bf(rows,brand)
+    for r in rows: r['family']=layout.family_for(r.get('section') or '',r.get('headline') or '')[0]
+    return rows
+@app.post('/api/calendar/{aid}/cancel',dependencies=[Depends(require_auth)])
+def calendar_cancel(aid:int):
+    """Cancelar la programación: vuelve a la bandeja sin perder nada."""
+    a=db.row('SELECT status FROM articles WHERE id=?',(aid,))
+    if not a: raise HTTPException(404)
+    if a['status']!='approved': raise HTTPException(400,'Solo se cancela lo programado y aún no publicado')
+    db.exec_("UPDATE articles SET status='review_ready',scheduled_at=NULL,schedule_error=NULL,schedule_auto=0,updated_at=CURRENT_TIMESTAMP WHERE id=?",(aid,))
+    newsroom.record(aid,'cancel','calendar','','approved')
+    return {'ok':True}
+
 @app.get('/media/render/{aid}.png',dependencies=[Depends(require_auth)])
 def render_file(aid:int):
     p=RENDER_DIR/f'article_{aid}.png'
@@ -2416,7 +2535,24 @@ def mark_final_images():
                   AND id IN (SELECT article_id FROM canva_designs WHERE design_id='upload')""")
 
 @app.on_event('startup')
+def _backup_before_release():
+    """Copia de seguridad de la base de datos antes de los cambios de esta versión (una por versión, si hay espacio)."""
+    import sqlite3, shutil
+    from .config import DB_PATH, DATA_DIR
+    try:
+        src=Path(DB_PATH)
+        if not src.is_file(): return
+        dest_dir=Path(DATA_DIR)/'backups'; dest_dir.mkdir(parents=True,exist_ok=True)
+        dest=dest_dir/('antes-de-%s.db'%VERSION)
+        if dest.exists() or shutil.disk_usage(dest_dir).free<src.stat().st_size*3: return
+        with closing(sqlite3.connect(str(src))) as a, closing(sqlite3.connect(str(dest))) as b: a.backup(b)
+        for old in sorted(dest_dir.glob('antes-de-*.db'),key=lambda p:p.stat().st_mtime)[:-3]: old.unlink()  # se guardan las 3 últimas
+        db.log('backup','Copia de seguridad guardada: %s'%dest.name)
+    except Exception as e: db.log('backup_error',str(e)[:200])
 def startup():
+    _backup_before_release()
+    try: newsroom._ensure()
+    except Exception as e: db.log('newsroom_error',str(e)[:200])
     for ensure in (videos._ensure, efemerides.ensure):  # tablas nuevas antes de la primera petición
         try: ensure()
         except Exception as e: db.log('startup_error',str(e)[:200])
@@ -2449,6 +2585,7 @@ def startup():
     if os.getenv('DISABLE_SCHEDULER','false').lower() not in {'1','true','yes'}:
         threading.Thread(target=scheduler_loop,daemon=True).start()
         threading.Thread(target=publish_loop,daemon=True).start()
+        threading.Thread(target=newsroom.loop,daemon=True).start()
         try: planner.rebuild_schedule()  # reparte lo pendiente con la parrilla actual
         except Exception as e: db.log('schedule_error',str(e)[:250])
         try: pipeline.queue_useful_pending()
